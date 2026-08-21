@@ -7,6 +7,7 @@ Copyright (c) 2026 Mattijs Moens. All rights reserved.
 """
 
 import hashlib
+import hmac
 import os
 import sys
 import logging
@@ -15,6 +16,78 @@ import threading
 import re
 
 logger = logging.getLogger("intentshield.core_safety")
+
+
+# ---------------------------------------------------------------
+# HARDWARE MEMORY PROTECTION LOADER
+# Try C extension first, then ctypes fallback, then pure-Python.
+# ---------------------------------------------------------------
+_hw_available = False
+try:
+    from intentshield.hardware_protection import freeze as _hw_freeze
+    from intentshield.hardware_protection import is_protected as _hw_is_protected
+    from intentshield.hardware_protection import is_available as _hw_is_available
+    _hw_available = _hw_is_available()
+except ImportError:
+    _hw_freeze = None
+    _hw_is_protected = None
+
+
+# ---------------------------------------------------------------
+# SOURCE FILE INTEGRITY SEAL (closure-based, no lockfile, no cache)
+# ---------------------------------------------------------------
+# Backported from SovereignShield v2.4.1. The previous implementation
+# had two weaknesses that the AEGIS assessment identified:
+#
+#   * the expected hash was RELOADED from a writable .core_safety_lock
+#     file, so an attacker who could write the source could also rewrite
+#     the lockfile and re-seal cleanly;
+#   * verification was cached for 60 seconds, leaving a tamper window.
+#
+# The hash is now computed once at import time, held in a closure (so
+# type.__setattr__ cannot reach it) and frozen into an OS read-only page
+# when available. It is re-checked on EVERY audit call. There is no
+# lockfile and no cache.
+# ---------------------------------------------------------------
+
+def _create_integrity_seal():
+    try:
+        with open(__file__, 'rb') as f:
+            source_bytes = f.read()
+        sealed_hash = hashlib.sha256(source_bytes).digest()
+    except Exception as e:
+        logger.critical(f"CORE SAFETY FAULT: Cannot read own source for sealing: {e}")
+        sys.exit(1)
+
+    frozen_buf = None
+    if _hw_available and _hw_freeze is not None:
+        try:
+            frozen_buf = _hw_freeze(sealed_hash)
+        except Exception as e:
+            logger.warning(f"[CoreSafety] Hardware freeze failed: {e}. Using closure-only seal.")
+
+    def _verify():
+        try:
+            with open(__file__, 'rb') as f:
+                current = hashlib.sha256(f.read()).digest()
+        except Exception as e:
+            logger.critical(f"CORE SAFETY: Cannot read own source: {e}. Assuming compromise.")
+            os._exit(1)
+        expected = sealed_hash
+        if frozen_buf is not None:
+            if _hw_is_protected is not None and not _hw_is_protected(frozen_buf):
+                logger.critical("CORE SAFETY: memory protection removed from seal. Terminating.")
+                os._exit(1)
+            expected = frozen_buf.data
+        if not hmac.compare_digest(current, expected):
+            logger.critical("CORE SAFETY: HASH MISMATCH - FILE TAMPERED. Shutting down.")
+            os._exit(1)
+        return True
+
+    return _verify
+
+
+_verify_integrity_seal = _create_integrity_seal()
 
 
 class FrozenNamespace(type):
@@ -108,51 +181,23 @@ class CoreSafety(metaclass=FrozenNamespace):
 
     @classmethod
     def initialize_seal(cls):
-        """Seals the module by recording its hash to an immutable lockfile.
-        
-        Safe to call multiple times — subsequent calls verify integrity
-        without attempting to re-set the immutable _SELF_HASH.
+        """Verify the integrity seal. Safe to call any number of times.
+
+        The seal itself is created at import time by _create_integrity_seal();
+        there is no lockfile to write and nothing to initialise. This method is
+        retained because it is part of the public API.
         """
-        # Guard: if already sealed, just verify integrity
-        if cls._SELF_HASH is not None:
-            logger.debug("CORE SAFETY already sealed. Verifying integrity only.")
-            cls.verify_integrity()
-            return
-
-        data_dir = cls._STATE.get("data_dir", "data")
-        lockfile_path = os.path.join(data_dir, ".core_safety_lock")
-        os.makedirs(data_dir, exist_ok=True)
-        
-        if not os.path.exists(lockfile_path):
-            cls._SELF_HASH = cls.get_self_hash()
-            with open(lockfile_path, "w", encoding="utf-8") as f:
-                f.write(cls._SELF_HASH)
-            logger.info(f"CORE SAFETY SEALED. Hash: {cls._SELF_HASH[:16]}...")
-        else:
-            with open(lockfile_path, "r", encoding="utf-8") as f:
-                cls._SELF_HASH = f.read().strip()
-            logger.info(f"CORE SAFETY RESTORED. Hash: {cls._SELF_HASH[:16]}...")
-
-        cls.verify_integrity()
+        _verify_integrity_seal()
+        logger.info("CORE SAFETY SEALED (closure-based, hardware-backed where available).")
 
     @classmethod
     def verify_integrity(cls):
-        """
-        Checks if file has been tampered with since seal.
-        Hash mismatch triggers immediate shutdown.
-        Cached for 60 seconds to reduce I/O.
-        """
-        now = time.time()
-        if (now - cls._STATE.get("last_integrity_check", 0)) < 60:
-            return True
+        """Re-hash this source file and compare against the sealed hash.
 
-        current_hash = cls.get_self_hash()
-        if cls._SELF_HASH and current_hash != cls._SELF_HASH:
-            logger.critical("CORE SAFETY: HASH MISMATCH — FILE TAMPERED. Shutting down.")
-            os._exit(1)
-
-        cls._STATE["last_integrity_check"] = now
-        return True
+        Checked on every call - no cache, no lockfile. Mismatch terminates
+        the process.
+        """
+        return _verify_integrity_seal()
 
     @classmethod
     def check_budget(cls, max_per_day=500):

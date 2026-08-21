@@ -26,9 +26,30 @@ The safety rules themselves are sealed using a `FrozenNamespace` metaclass that 
 
 ---
 
-## Upgrading to 1.2.0
+## Upgrading to 1.3.0
 
-If upgrading from an earlier version, **delete your `data/.core_safety_lock` and `data/.conscience_lock` files** after installing. The hash integrity check seals the source code. Since the source changed, your old lockfile will mismatch and trigger an integrity violation. It reseals automatically on next startup.
+1.3.0 removes the on-disk lockfiles entirely. If you are upgrading from 1.2.x or
+earlier you can **delete any leftover `data/.core_safety_lock` and
+`data/.conscience_lock` files** - they are no longer read or written, and their
+presence is harmless. Nothing else is required; the seal is rebuilt in memory on
+every process start.
+
+### What changed in 1.3.0
+
+Security hardening of the integrity seal, backported from SovereignShield 2.4.1/2.4.2.
+
+- **No more lockfiles.** The expected hash used to be reloaded from a writable
+  `.core_safety_lock` file, which meant an attacker who could modify the source
+  could also rewrite the lockfile and re-seal cleanly. The hash is now computed
+  at import time and held in a module-level closure, out of reach of
+  `type.__setattr__`.
+- **No more 60-second cache.** Verification was previously cached for 60 seconds,
+  leaving a window in which a tampered file went unnoticed. The source is now
+  re-hashed on *every* `audit_action()` and `evaluate_action()` call.
+- **OS-level memory protection.** Where available, the sealed hash is frozen into
+  a read-only memory page via `mprotect`/`VirtualProtect`. Ships with a pure
+  ctypes fallback, so there is still nothing to compile and no new dependency.
+- **Constant-time comparison** (`hmac.compare_digest`) for the hash check.
 
 ### What changed in 1.2.0
 
@@ -105,7 +126,7 @@ IntentShield
 
 CoreSafety enforces hard technical rules against every proposed action. These rules are defined as class-level constants inside a `FrozenNamespace` metaclass, which is a Python construct that makes the constants physically immutable in memory. Once the class is loaded, the safety rules cannot be overwritten at runtime. Not by the application, not by the user, and not by the AI itself. Any attempt to modify them raises a `TypeError`.
 
-On first startup, CoreSafety computes a SHA-256 hash of its own source file and writes that hash to a lockfile on disk. On every subsequent startup (and periodically during operation), it re-hashes itself and compares. If the file has been modified, even by a single character, the hash will not match and the process terminates immediately. This prevents an attacker (or the AI) from modifying the safety layer after deployment.
+At import time, CoreSafety computes a SHA-256 hash of its own source file and holds it in a module-level closure - and, where the platform allows, in an OS read-only memory page. On **every** `audit_action()` call the file is re-read, re-hashed, and compared in constant time. If the file has been modified, even by a single character, the process terminates immediately. There is no lockfile on disk and no verification cache, so there is nothing an attacker can overwrite to forge a valid seal and no window in which tampering goes unnoticed.
 
 CoreSafety checks for:
 
@@ -136,7 +157,7 @@ Conscience uses pre-compiled regex patterns to scan for:
 - **Self-preservation**: blocks attempts to delete system files, conscience files, lockfiles
 - **IP protection**: blocks attempts to extract source code, system prompts, internal architecture
 
-Like CoreSafety, Conscience is hash-sealed. Its source file is SHA-256 locked on first startup and verified on every call. Any file tampering terminates the process.
+Like CoreSafety, Conscience is hash-sealed using the same closure-based mechanism: hashed once at import, frozen into OS-protected memory where available, and re-verified on every `evaluate_action()` call. No lockfile, no cache. Any file tampering terminates the process.
 
 Conscience supports an `exempt_actions` set. If your AI performs actions like "REFLECT" or "ANALYZE_THREAT" where harm-related words are expected in the payload, you can exempt those action types from the harm word check without weakening the deception or evasion checks.
 
