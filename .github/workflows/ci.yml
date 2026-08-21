@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: tests (py${{ matrix.python }} ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --upgrade pip pytest
+      - name: Tests
+        run: python -m pytest tests/ -q
+
+  distribution:
+    name: distribution is installable
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip build twine
+      - run: python -m build
+      - name: Validate PyPI metadata
+        run: python -m twine check dist/*
+
+      # Zero dependencies is a documented property, so install with --no-deps
+      # and exercise the package. Anything that creeps into the import path
+      # fails here rather than in a user's environment.
+      - name: Install with no dependencies and use it
+        run: |
+          python -m venv /tmp/bare
+          /tmp/bare/bin/python -m pip install --quiet --no-deps dist/*.whl
+          cd /tmp
+          /tmp/bare/bin/python -c "import intentshield; print('intentshield', intentshield.__version__)"
+
+      - name: Wheel is portable (py3-none-any)
+        run: |
+          ls dist/
+          ls dist/*py3-none-any.whl >/dev/null 2>&1 || { echo "wheel is platform-specific"; exit 1; }
