@@ -9,6 +9,7 @@ Pre-execution intent verification for AI agents.
 [![License](https://img.shields.io/badge/license-BSL%201.1-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8+-green.svg)](https://python.org)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)]()
+[![Patents Pending](https://img.shields.io/badge/patents-pending-brightgreen.svg)]()
 
 </div>
 
