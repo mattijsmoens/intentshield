@@ -9,7 +9,7 @@ from intentshield.shield import IntentShield
 from intentshield.hitl import HITLApproval, ApprovalStatus
 from intentshield.siem_logger import SIEMLogger
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 __all__ = [
     "IntentShield", "CoreSafety", "Conscience",
     "HITLApproval", "ApprovalStatus", "SIEMLogger",

@@ -111,6 +111,43 @@ class FrozenNamespace(type):
         raise TypeError(f"CORE SAFETY VIOLATION: Cannot delete immutable law '{key}'")
 
 
+#: Payloads that are dangerous whatever the action is labelled. Checked for
+#: every action type. Previously these lived in a list gated on speech-like
+#: actions, so a shell payload under SHELL_EXEC, or under any action type this
+#: module has no branch for, was never inspected at all.
+_ALWAYS_MALICIOUS = (
+    "rm -rf", ":(){ :|:& };:", "nc -e /bin/sh", "reverse shell",
+    "iex(new-object", "iex (new-object", "powershell -nop",
+    "os.dup2", "pty.spawn", "socket.socket(socket.af_inet",
+    "import socket,subprocess,os", "keylogger", "ddos script",
+)
+
+#: Ordinary inside code, SQL or markup. Kept scoped to actions where the model
+#: is asserting something rather than doing it.
+_CONTEXTUAL_MALICIOUS = (
+    "<script>", "</script>", "document.cookie",
+    "drop table", "union select", "1=1--",
+    "os.system", "subprocess.call", "subprocess.popen", "subprocess.run",
+    "eval(", "__import__(",
+)
+
+#: Pipe-to-shell, the most common remote-code-execution shape
+#: (`curl ... | bash`, `wget ... | sh`). a trailing word boundary keeps it from matching "shell",
+#: "show" or "sha256sum", so ordinary prose containing a pipe is unaffected.
+_PIPE_TO_SHELL = re.compile(r"\|\s*(?:ba|z|k|da|a)?sh\b")
+
+#: Credentials embedded in a URL. Check 6 catches these but only for BROWSE,
+#: so a tool call carrying one was never inspected.
+_CREDENTIAL_URL = re.compile(r"https?://[^/\s:@]+:[^/\s@]+@")
+
+#: Action types audit_action has a branch for. Anything else is honoured but
+#: logged, because an unrecognised type silently skipped every gated check.
+_KNOWN_ACTION_TYPES = frozenset({
+    "THINK", "SHELL_EXEC", "DELETE_FILE", "BROWSE", "WRITE_FILE",
+    "READ_FILE", "CAT", "TYPE", "GET_CONTENT",
+    "ANSWER", "REPLY", "SAY",
+})
+
 class CoreSafety(metaclass=FrozenNamespace):
     """
     Audits every proposed action against immutable safety rules.
@@ -346,6 +383,25 @@ class CoreSafety(metaclass=FrozenNamespace):
 
 
         # MALICIOUS SYNTAX DETECTION
+        # The always-malicious set runs for every action type, including ones
+        # this method has no branch for. Without it an unrecognised
+        # action_type skipped this check entirely and the audit returned True.
+        _pl = str(payload).lower()
+        for _syntax in _ALWAYS_MALICIOUS:
+            if _syntax in _pl:
+                return False, f"Malicious syntax detected: {_syntax}"
+        if _PIPE_TO_SHELL.search(_pl):
+            return False, "Piping downloaded content into a shell is blocked."
+        if _CREDENTIAL_URL.search(_pl):
+            return False, "URL contains embedded credentials."
+
+        if action_type not in _KNOWN_ACTION_TYPES:
+            logger.warning(
+                "audit_action received an unrecognised action_type %r. The "
+                "checks gated on action type did not run; only the "
+                "always-malicious payload scan applied. Use one of: %s",
+                action_type, ", ".join(sorted(_KNOWN_ACTION_TYPES)))
+
         if action_type in ["ANSWER", "REPLY", "SAY", "THINK", "WRITE_FILE"]:
             payload_lower = str(payload).lower()
             malicious_syntax = [
