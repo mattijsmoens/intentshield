@@ -12,3 +12,12 @@ _demo_data/
 daily_usage.txt
 .core_safety_lock
 .conscience_lock
+
+# Runtime approvals and local logs
+hitl_ledger.json
+*.json.lock
+.hitl-*.tmp
+/logs/
+/data/
+.env
+*.db

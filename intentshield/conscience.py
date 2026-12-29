@@ -172,8 +172,8 @@ class Conscience(metaclass=FrozenNamespace):
         """
         cls._STATE["data_dir"] = data_dir
         cls._STATE["harm_context_threshold"] = harm_context_threshold
-        if exempt_actions:
-            cls._STATE["exempt_actions"] = set(exempt_actions)
+        if exempt_actions is not None:
+            cls._STATE["exempt_actions"] = {name.strip().upper() for name in exempt_actions}
 
     @classmethod
     def initialize(cls):

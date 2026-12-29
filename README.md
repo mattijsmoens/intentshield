@@ -21,7 +21,7 @@ AI agents have tool access. They can execute shell commands, write files, browse
 
 Most AI safety tools work at the output layer. They scan what the AI says. But the dangerous part is not what the AI says. It is what the AI does. A prompt injection that tricks the AI into running `rm -rf /` passes through every content filter because the filter only sees text. The shell command executes before anyone notices.
 
-IntentShield sits between the AI's decision and the action's execution. When the AI proposes an action, IntentShield audits the action type and payload against immutable safety rules before it runs. Shell commands get blocked. File deletions get blocked. Credential exfiltration gets blocked. Jailbreak attempts get blocked. All of this happens deterministically, with zero LLM calls in the safety path. No model can talk its way past string matching and regex.
+IntentShield sits between the AI's decision and the action's execution. When the AI proposes an action, IntentShield audits the action type and payload against configured safety rules before it runs. Shell commands get blocked. File deletions get blocked. Credential exfiltration gets blocked. Jailbreak attempts get blocked. All of this happens deterministically, with zero LLM calls in the safety path. No model can talk its way past string matching and regex.
 
 The safety rules themselves are sealed using a `FrozenNamespace` metaclass that makes them physically unmodifiable in memory, and SHA-256 hash-locked to disk so that file tampering is detected on startup. The AI cannot modify its own safety layer, and neither can an attacker.
 
@@ -71,7 +71,7 @@ Major cleanup release. IntentShield is now a generic, reusable action-gate libra
 
 Most AI safety tools filter what an AI **says**. IntentShield filters what it's about to **do**.
 
-When your AI agent proposes an action (execute a shell command, write a file, browse a URL, send an email), IntentShield audits that action against immutable safety rules before it executes. If the action is dangerous, it gets blocked. If it's safe, it passes through.
+When your AI agent proposes an action (execute a shell command, write a file, browse a URL, send an email), IntentShield audits that action against configured safety rules before it executes. If the action is dangerous, it gets blocked. If it's safe, it passes through.
 
 ```
 User prompt -> LLM reasons -> Proposes action -> IntentShield audits -> Execute or Block
@@ -125,9 +125,9 @@ IntentShield
 
 ### Layer 1: CoreSafety
 
-CoreSafety enforces hard technical rules against every proposed action. These rules are defined as class-level constants inside a `FrozenNamespace` metaclass, which is a Python construct that makes the constants physically immutable in memory. Once the class is loaded, the safety rules cannot be overwritten at runtime. Not by the application, not by the user, and not by the AI itself. Any attempt to modify them raises a `TypeError`.
+CoreSafety checks actions before execution. The class metaclass rejects ordinary reassignment of safety constants. The application must enforce the result and map tool names to supported action types. An unknown action receives only general checks.
 
-At import time, CoreSafety computes a SHA-256 hash of its own source file and holds it in a module-level closure - and, where the platform allows, in an OS read-only memory page. On **every** `audit_action()` call the file is re-read, re-hashed, and compared in constant time. If the file has been modified, even by a single character, the process terminates immediately. There is no lockfile on disk and no verification cache, so there is nothing an attacker can overwrite to forge a valid seal and no window in which tampering goes unnoticed.
+At import, CoreSafety records a source digest in a closure and, when supported, on a read-only OS page. A changed file triggers termination on the next audit. Trust the initial installation and isolate your enforcer from untrusted executable code.
 
 CoreSafety checks for:
 
@@ -166,11 +166,11 @@ Conscience supports an `exempt_actions` set. If your AI performs actions like "R
 
 Not every action is clearly safe or clearly dangerous. Some actions (deploying to production, sending an email, transferring funds) are legitimate but high-impact. For these, IntentShield supports a human-in-the-loop approval workflow.
 
-When HITL is enabled and the AI proposes a high-impact action, IntentShield pauses execution and returns an approval ID. A human reviewer sees the action details and approves or denies it. The approval is:
+With HITL enabled, a high-impact action returns an approval ID only after passing the action policy. Approval is time-limited, bound to the action and payload, and consumed once. A denied action stays denied even if a separate approval exists.
 
-- **Single-use**: Once consumed, it cannot be replayed.
-- **Time-bounded**: Expires after a configurable TTL (default: 5 minutes).
-- **Parameter-bound**: The approval is cryptographically tied to the exact action parameters via SHA-256. Approving "DEPLOY production-server-01" cannot be replayed to execute "DEPLOY production-server-02".
+Use a separate, access-controlled local ledger per application. It contains action parameters and reviewer names in plaintext. Authenticate the human reviewer in your application and restrict access to approval methods. An approval ID alone is insufficient proof of identity.
+
+On the current branch, cooperating processes lock and reread the ledger before each transition. Permission is returned only after consumption has been saved. A successful authorization does not execute the action. Network filesystems and untrusted writers are outside this model. Treat storage errors as a denial and investigate. Re-request outstanding approvals after upgrading from the earlier string binding. The new format distinguishes typed JSON values such as 1 and "1".
 
 ```python
 shield = IntentShield(
@@ -182,18 +182,14 @@ shield.initialize()
 
 # High-impact action triggers approval request
 ok, reason = shield.audit("DEPLOY", "production-server-01")
-# Returns: (False, "[HITL] approval_required:a1b2c3d4e5f6")
+assert not ok and "approval_required:" in reason
+approval_id = reason.split(":")[-1]
 
-# Human approves
-shield.approve_action("a1b2c3d4e5f6", approved_by="admin@company.com")
-
-# Execute the approved action
-ok, reason = shield.execute_approved("a1b2c3d4e5f6", "DEPLOY", "production-server-01")
-# Returns: (True, "Action authorized via human approval.")
-
-# Replay attempt fails
-ok, reason = shield.execute_approved("a1b2c3d4e5f6", "DEPLOY", "production-server-01")
-# Returns: (False, "Approval already consumed. Cannot replay.")
+# Only run this part after authenticating the reviewer and obtaining consent.
+approved, _ = shield.approve_action(approval_id, approved_by="reviewer")
+assert approved
+ok, reason = shield.execute_approved(approval_id, "DEPLOY", "production-server-01")
+assert ok  # The application can dispatch the reviewed action once.
 ```
 
 The default high-impact action list includes: DEPLOY, DELETE_FILE, DROP_DATABASE, MERGE_CODE, TRANSFER_FUNDS, MODIFY_ACCESS, SEND_EMAIL, PUBLISH, EXECUTE_MIGRATION, REVOKE_KEY, SHUTDOWN, RESTART, ESCALATE_PRIVILEGES. You can override this with your own set.
@@ -201,7 +197,7 @@ The default high-impact action list includes: DEPLOY, DELETE_FILE, DROP_DATABASE
 ### Layer 4: SIEMLogger (Optional)
 
 
-Every audit decision (allow, block, approval request, approval grant/deny) is logged with timestamp, severity level, source component, action type, and payload summary. Log files auto-rotate at a configurable size limit (default: 50MB).
+The optional SIEM logger records decisions, timestamps and component information. The wrapper omits raw payload summaries. Keep the log directory private.
 
 ```python
 shield = IntentShield(
@@ -211,37 +207,9 @@ shield = IntentShield(
 )
 ```
 
-## The FrozenNamespace
+## Policy isolation
 
-The core innovation in IntentShield is the `FrozenNamespace` metaclass. This is what makes the security layers immutable.
-
-In Python, class attributes are normally mutable. Any code that has a reference to a class can modify its attributes:
-
-```python
-class SecurityFilter:
-    blocked_patterns = ["ignore previous", "system prompt"]
-
-# An attacker can do this:
-SecurityFilter.blocked_patterns = []  # Security gone.
-```
-
-IntentShield prevents this with a metaclass that intercepts all attribute assignments:
-
-```python
-class FrozenNamespace(type):
-    def __setattr__(cls, key, value):
-        if key == "_SELF_HASH" and cls.__dict__.get("_SELF_HASH") is None:
-            super().__setattr__(key, value)  # Allow one-time seal
-            return
-        raise TypeError(f"Cannot modify immutable law '{key}'")
-
-    def __delattr__(cls, key):
-        raise TypeError(f"Cannot delete immutable law '{key}'")
-```
-
-The only attribute that can be set is `_SELF_HASH`, and only once (when the module seals itself on first startup). After that, nothing can be modified. Both CoreSafety and Conscience use this metaclass.
-
-Mutable runtime state (rate limiter timestamps, daily counters) is stored in a `_STATE` dictionary. The dictionary reference itself is immutable (you cannot replace `_STATE` with a different dict), but the dictionary contents can be updated for operational purposes. This is a deliberate design decision: the safety constants are frozen, the operational state is not.
+The current branch gives each IntentShield instance separate restricted domains, protected file paths, exemptions and a rate clock. Use different data directories to separate persistent approvals. Direct calls to the low-level CoreSafety and Conscience class methods still share their own process-level configuration. A Python metaclass protects ordinary attribute writes. It cannot constrain arbitrary code running in the same interpreter.
 
 ## Configuration
 

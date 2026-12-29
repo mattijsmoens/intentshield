@@ -7,6 +7,8 @@ Copyright (c) 2026 Mattijs Moens. All rights reserved.
 """
 
 import logging
+import math
+import threading
 from intentshield.core_safety import CoreSafety
 from intentshield.conscience import Conscience
 from intentshield.hitl import HITLApproval
@@ -36,7 +38,9 @@ class IntentShield:
     def __init__(self, data_dir="data", restricted_domains=None,
                  protected_files=None, exempt_actions=None,
                  enable_hitl=False, hitl_actions=None, hitl_ttl=300,
-                 enable_siem=False, siem_path=None, siem_format="json"):
+                 enable_siem=False, siem_path=None, siem_format="json",
+                 rate_limit_interval=0.5, harm_context_threshold=2,
+                 extra_exfiltration_signals=None):
         """
         Args:
             data_dir: Directory for lock files and usage tracking
@@ -52,15 +56,27 @@ class IntentShield:
         """
         self.data_dir = data_dir
 
-        CoreSafety.configure(
-            data_dir=data_dir,
-            restricted_domains=restricted_domains,
-            protected_files=protected_files
-        )
-        Conscience.configure(
-            data_dir=data_dir,
-            exempt_actions=exempt_actions
-        )
+        if not math.isfinite(rate_limit_interval) or rate_limit_interval < 0:
+            raise ValueError("rate_limit_interval must be finite and nonnegative")
+        self.rate_limit_interval = rate_limit_interval
+
+        # The low-level APIs use classmethods for backwards compatibility.
+        # Give each wrapper its own state and lock, including the rate clock.
+        # Source seals and built-in constants are shared read-only.
+        class LocalSafety(CoreSafety):
+            _LOCK = threading.Lock()
+            _STATE = {"last_action_time": 0, "last_integrity_check": 0}
+
+        class LocalConscience(Conscience):
+            _STATE = {"last_integrity_check": 0}
+
+        self._safety = LocalSafety
+        self._conscience = LocalConscience
+        self._safety.configure(data_dir=data_dir, restricted_domains=restricted_domains,
+                               protected_files=protected_files,
+                               extra_exfiltration_signals=extra_exfiltration_signals)
+        self._conscience.configure(data_dir=data_dir, exempt_actions=exempt_actions,
+                                   harm_context_threshold=harm_context_threshold)
 
         # HITL approval layer (optional)
         self.hitl = None
@@ -83,8 +99,8 @@ class IntentShield:
 
     def initialize(self):
         """Seal both safety modules. Call once at startup."""
-        CoreSafety.initialize_seal()
-        Conscience.initialize()
+        self._safety.initialize_seal()
+        self._conscience.initialize()
         logger.info("IntentShield initialized and sealed.")
 
     def audit(self, action_type, payload="", invoker_role="Unknown"):
@@ -103,20 +119,24 @@ class IntentShield:
             (False, "approval_required:APPROVAL_ID") — the caller should
             extract the approval_id and present it to a human reviewer.
         """
+        if not isinstance(action_type, str) or not action_type.strip():
+            return False, "An action type is required."
+        action_type = action_type.strip().upper()
         # Layer 1: CoreSafety (deterministic rules)
-        ok, reason = CoreSafety.audit_action(action_type, payload, invoker_role)
+        ok, reason = self._safety.audit_action(action_type, payload, invoker_role,
+                                               rate_limit_interval=self.rate_limit_interval)
         if not ok:
             if self.siem:
                 self.siem.log_block("CoreSafety", action_type, reason,
-                                    payload_summary=str(payload)[:200])
+                                    payload_summary="[omitted]")
             return False, f"[CoreSafety] {reason}"
 
         # Layer 2: Conscience (ethical evaluation)
-        ok, reason = Conscience.evaluate_action(action_type, payload)
+        ok, reason = self._conscience.evaluate_action(action_type, payload)
         if not ok:
             if self.siem:
                 self.siem.log_block("Conscience", action_type, reason,
-                                    payload_summary=str(payload)[:200])
+                                    payload_summary="[omitted]")
             return False, f"[Conscience] {reason}"
 
         # Layer 3: HITL approval check (optional)
@@ -129,7 +149,7 @@ class IntentShield:
                         source_component="HITLApproval",
                         action_type=action_type,
                         reason=f"Approval required: {hitl_result['approval_id']}",
-                        payload_summary=str(payload)[:200],
+                        payload_summary="[omitted]",
                     )
                 return False, f"[HITL] approval_required:{hitl_result['approval_id']}"
             elif hitl_result["status"] != "allowed":
@@ -137,7 +157,7 @@ class IntentShield:
                 if self.siem:
                     self.siem.log_block("HITLApproval", action_type,
                                         f"Unexpected HITL status: {hitl_result['status']}",
-                                        payload_summary=str(payload)[:200])
+                                        payload_summary="[omitted]")
                 return False, f"[HITL] Unexpected status: {hitl_result['status']}"
 
         # All checks passed
@@ -172,4 +192,15 @@ class IntentShield:
         """Execute a previously approved HITL action. Returns (allowed, reason)."""
         if not self.hitl:
             return False, "HITL not enabled."
+        # Approval is an extra condition. Recheck the current deterministic
+        # policy, without charging the request twice for rate limiting.
+        if not isinstance(action_type, str) or not action_type.strip():
+            return False, "An action type is required."
+        action_type = action_type.strip().upper()
+        ok, reason = self._safety.audit_action(action_type, payload, rate_limit_interval=0)
+        if not ok:
+            return False, f"[CoreSafety] {reason}"
+        ok, reason = self._conscience.evaluate_action(action_type, payload)
+        if not ok:
+            return False, f"[Conscience] {reason}"
         return self.hitl.execute_approved(approval_id, action_type, payload)

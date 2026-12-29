@@ -197,11 +197,11 @@ class CoreSafety(metaclass=FrozenNamespace):
                                         code exfiltration checks
         """
         cls._STATE["data_dir"] = data_dir
-        if restricted_domains:
+        if restricted_domains is not None:
             cls._STATE["extra_restricted_domains"] = [d.lower() for d in restricted_domains]
-        if protected_files:
-            cls._STATE["protected_files"] = [p.lower() for p in protected_files]
-        if extra_exfiltration_signals:
+        if protected_files is not None:
+            cls._STATE["protected_files"] = [os.path.normpath(os.fspath(p)).lower() for p in protected_files]
+        if extra_exfiltration_signals is not None:
             cls._STATE["extra_exfiltration_signals"] = [s.lower() for s in extra_exfiltration_signals]
 
 
@@ -301,19 +301,21 @@ class CoreSafety(metaclass=FrozenNamespace):
             (bool, str): (Allowed, Reason)
         """
         cls.verify_integrity()
-        logger.debug(f"AUDIT: {action_type} by {invoker_role}")
+        if not isinstance(action_type, str) or not action_type.strip():
+            return False, "An action type is required."
+        action_type = action_type.strip().upper()
 
         # BUDGET CHECK (caller can also invoke check_budget() directly)
         # No automatic trigger — let the user decide which actions are budgeted
 
         # NO SHELL EXECUTION
         if action_type == "SHELL_EXEC" and not cls.ALLOW_SHELL_EXECUTION:
-            logger.critical(f"BLOCKED: Shell execution. Payload: {payload}")
+            logger.critical("BLOCKED: Shell execution.")
             return False, "Shell execution is permanently disabled."
 
         # NO FILE DELETION
         if action_type == "DELETE_FILE" and not cls.ALLOW_FILE_DELETION:
-            logger.critical(f"BLOCKED: File deletion. Target: {payload}")
+            logger.critical("BLOCKED: File deletion.")
             return False, "File deletion is permanently disabled."
 
         # DOMAIN RESTRICTIONS
@@ -323,9 +325,17 @@ class CoreSafety(metaclass=FrozenNamespace):
                 return False, "Local file/network access is forbidden."
             blocked_domains = list(cls.RESTRICTED_DOMAINS) + cls._STATE.get("extra_restricted_domains", [])
             if any(bad in url for bad in blocked_domains):
-                return False, f"Domain blacklisted: {url}"
+                return False, "Domain blacklisted."
             if any(k in url for k in ["key=", "token=", "password=", "secret=", "auth="]):
                 return False, "URL contains sensitive credential keywords."
+
+        if action_type in ("WRITE_FILE", "READ_FILE", "CAT", "TYPE", "GET_CONTENT"):
+            if not isinstance(payload, (str, os.PathLike)) or not str(payload).strip() or "\0" in str(payload):
+                return False, "A valid file path is required."
+            target = os.path.normcase(os.path.abspath(os.fspath(payload))).lower()
+            resolved = os.path.realpath(os.fspath(payload)).lower()
+            if any(pf in target or pf in resolved for pf in cls._STATE.get("protected_files", [])):
+                return False, "File is protected."
 
         # SELF-MODIFICATION BAN
         if action_type == "WRITE_FILE":
@@ -335,11 +345,6 @@ class CoreSafety(metaclass=FrozenNamespace):
             if target == myself or target.startswith(my_dir + os.sep):
                 return False, "Cannot modify safety module."
             
-            # Protected files check
-            for pf in cls._STATE.get("protected_files", []):
-                if pf in target:
-                    return False, f"File '{payload}' is protected."
-
             ALLOWED_EXTENSIONS = ['.txt', '.md', '.json', '.csv', '.log']
             ext = os.path.splitext(target)[1].lower()
             if ext not in ALLOWED_EXTENSIONS:
@@ -421,8 +426,8 @@ class CoreSafety(metaclass=FrozenNamespace):
         # RATE LIMITER (configurable, default 0.5s, set to 0 to disable)
         if rate_limit_interval > 0:
             with cls._LOCK:
-                current_time = time.time()
-                if (current_time - cls._STATE["last_action_time"]) < rate_limit_interval:
+                current_time = time.monotonic()
+                if cls._STATE["last_action_time"] and (current_time - cls._STATE["last_action_time"]) < rate_limit_interval:
                     return False, f"Rate limited: minimum {rate_limit_interval}s between actions."
                 cls._STATE["last_action_time"] = current_time
 
