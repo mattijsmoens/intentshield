@@ -12,7 +12,7 @@ setup(
     long_description_content_type="text/markdown",
     url="https://github.com/mattijsmoens/intentshield",
     license="BSL-1.1",
-    packages=find_packages(),
+    packages=find_packages(include=["intentshield", "intentshield.*"]),
     python_requires=">=3.8",
     install_requires=[],
     classifiers=[

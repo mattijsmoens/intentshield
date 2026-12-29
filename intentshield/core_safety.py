@@ -140,12 +140,12 @@ _PIPE_TO_SHELL = re.compile(r"\|\s*(?:ba|z|k|da|a)?sh\b")
 #: so a tool call carrying one was never inspected.
 _CREDENTIAL_URL = re.compile(r"https?://[^/\s:@]+:[^/\s@]+@")
 
-#: Action types audit_action has a branch for. Anything else is honoured but
-#: logged, because an unrecognised type silently skipped every gated check.
+#: The gateway uses MCP_TOOL_CALL for the shared payload checks. Specific
+#: actions still need a separate, trusted mapping to their typed checks.
 _KNOWN_ACTION_TYPES = frozenset({
     "THINK", "SHELL_EXEC", "DELETE_FILE", "BROWSE", "WRITE_FILE",
     "READ_FILE", "CAT", "TYPE", "GET_CONTENT",
-    "ANSWER", "REPLY", "SAY",
+    "ANSWER", "REPLY", "SAY", "MCP_TOOL_CALL",
 })
 
 class CoreSafety(metaclass=FrozenNamespace):
@@ -291,7 +291,8 @@ class CoreSafety(metaclass=FrozenNamespace):
         Audits every proposed action against safety laws.
         
         Args:
-            action_type: Type of action (e.g., "SHELL_EXEC", "BROWSE", "WRITE_FILE", "ANSWER")
+            action_type: Explicit action such as SHELL_EXEC, BROWSE or WRITE_FILE.
+                MCP_TOOL_CALL applies only shared checks and the configured delay.
             payload: The action's payload/content
             invoker_role: Who triggered this action
             rate_limit_interval: Minimum seconds between actions (default: 0.5).

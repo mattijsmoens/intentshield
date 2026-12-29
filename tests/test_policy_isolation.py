@@ -52,3 +52,12 @@ def test_public_workflow_authorizes_only_the_approved_request(tmp_path):
     assert not a.execute_approved(ticket, "DEPLOY", "other draft")[0]
     assert a.execute_approved(ticket, "DEPLOY", "reviewed draft")[0]
     assert not a.execute_approved(ticket, "DEPLOY", "reviewed draft")[0]
+
+
+def test_generic_gateway_action_is_recognized_but_does_not_replace_typed_checks(caplog):
+    from intentshield import CoreSafety
+    ok, _ = CoreSafety.audit_action("MCP_TOOL_CALL", "notes__list", rate_limit_interval=0)
+    assert ok
+    assert "unrecognised action_type" not in caplog.text
+    ok, _ = CoreSafety.audit_action("SHELL_EXEC", "notes__list", rate_limit_interval=0)
+    assert not ok

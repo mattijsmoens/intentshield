@@ -125,6 +125,8 @@ IntentShield
 
 ### Layer 1: CoreSafety
 
+The gateway uses `MCP_TOOL_CALL` for the shared payload checks and optional inter-action delay. It cannot infer whether an arbitrary tool executes a shell or accesses a file. Configure trusted tool mappings for specific action checks and deny tools that cannot be classified safely.
+
 CoreSafety checks actions before execution. The class metaclass rejects ordinary reassignment of safety constants. The application must enforce the result and map tool names to supported action types. An unknown action receives only general checks.
 
 At import, CoreSafety records a source digest in a closure and, when supported, on a read-only OS page. A changed file triggers termination on the next audit. Trust the initial installation and isolate your enforcer from untrusted executable code.
